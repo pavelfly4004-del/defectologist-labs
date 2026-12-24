@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Планировщик дефектолога</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font: 17px/1.5 system-ui, sans-serif; background: #f2f5f3; color: #203d35; margin: 0; }
+    main { max-width: 1040px; margin: 35px auto; padding: 0 20px; }
+    h1 { font-size: 34px; margin-bottom: 5px; }
+    h2 { font-size: 22px; margin-top: 0; }
+    section { background: white; border-radius: 12px; padding: 22px; margin: 20px 0; }
+    form, .toolbar, .stats { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    input, select, button { font: inherit; border: 1px solid #aebfb7; border-radius: 6px; padding: 9px 12px; }
+    input[type=text] { flex: 1; min-width: 180px; }
+    button { background: #e3eee8; color: #183c2e; cursor: pointer; }
+    button:disabled { opacity: .45; cursor: default; }
+    #error { color: #a32626; white-space: pre-wrap; }
+    #error:empty { display: none; }
+    #list { padding: 0; list-style: none; }
+    .task { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 0; border-bottom: 1px solid #edf0ed; }
+    .task-title { flex: 1; min-width: 180px; }
+    .done { text-decoration: line-through; color: #62726c; }
+    .badge { background: #edf3ee; border-radius: 7px; padding: 9px 14px; }
+    .badge strong { margin-left: 6px; }
+    dialog { border: 1px solid #b1c8b9; border-radius: 10px; max-width: 550px; width: 90%; }
+    dialog input { width: 100%; margin: 10px 0 18px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <header><h1>Планировщик дефектолога</h1><p>Занятия и подготовка учебных материалов</p><p id="stage"></p></header>
+  <section id="statistics" hidden aria-label="Статистика">
+    <div class="stats">
+      <span class="badge">Всего <strong id="total">0</strong></span>
+      <span class="badge">Выполнено <strong id="completed">0</strong></span>
+      <span class="badge">Осталось <strong id="active">0</strong></span>
+      <span class="badge">Выполнение <strong id="percent">0%</strong></span>
+    </div>
+  </section>
+  <section>
+    <h2>Новая задача</h2>
+    <form id="create"><label for="title">Название</label><input id="title" type="text" placeholder="Например, подготовить карточки" required maxlength="200"><button>Добавить</button></form>
+    <p id="error" role="alert"></p>
+  </section>
+  <section>
+    <form id="filters" hidden>
+      <label for="q">Поиск</label><input id="q" type="text" placeholder="Часть названия">
+      <label for="status">Статус</label><select id="status"><option value="all">Все задачи</option><option value="active">Активные</option><option value="completed">Выполненные</option></select>
+      <button>Применить</button>
+    </form>
+    <ul id="list" aria-label="Список задач"></ul>
+    <div id="pagination" class="toolbar" hidden>
+      <button id="prev">Назад</button><span id="pages"></span><button id="next">Вперёд</button>
+      <label for="limit">На странице</label><select id="limit"><option>10</option><option>5</option><option>20</option><option>50</option></select>
+    </div>
+  </section>
+  <dialog id="editDialog">
+    <form id="editForm"><h2>Редактирование задачи</h2><label for="editTitle">Новое название</label><input id="editTitle" type="text" required maxlength="200"><div class="toolbar"><button>Сохранить</button><button id="cancelEdit" type="button">Отмена</button></div></form>
+  </dialog>
+</main>
+<script>
+const el = id => document.getElementById(id);
+let page = 1, query = '', status = 'all', config, editId, generation = 0;
+
+async function api(url, method='GET', value) {
+  const response = await fetch(url, {method, headers: {'Content-Type':'application/json'},
+    body: value === undefined ? undefined : JSON.stringify(value)});
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Ошибка сервера');
+  return data;
+}
+
+async function run(action) {
+  el('error').textContent = '';
+  try { await action(); } catch(error) { el('error').textContent = error.message; }
+}
+
+async function refresh() {
+  const current = ++generation;
+  const params = new URLSearchParams({q:query, status, page, limit:el('limit').value});
+  const result = await api('/api/tasks?' + params);
+  if (current !== generation) return;
+  if (config.features.pagination && page > Math.max(1,result.total_pages)) {
+    page = Math.max(1,result.total_pages);
+    return refresh();
+  }
+  const items = Array.isArray(result) ? result : result.items;
+  el('list').replaceChildren();
+  if (!items.length) el('list').textContent = 'Задачи не найдены';
+  for (const task of items) {
+    const row = document.createElement('li'); row.className = 'task'; row.dataset.id = task.id;
+    const title = document.createElement('span'); title.className = 'task-title';
+    title.textContent = task.title; if(task.completed) title.classList.add('done');
+    if(config.stage >= 5) {
+      const completed = document.createElement('input'); completed.type='checkbox'; completed.checked=task.completed;
+      completed.setAttribute('aria-label','Выполнено — '+task.title);
+      completed.onchange = () => run(() => change(task.id,'PATCH',{completed:completed.checked}));
+      row.append(completed);
+    }
+    row.append(title);
+    if(config.stage >= 5) {
+      const edit = document.createElement('button'); edit.textContent='Изменить';
+      edit.setAttribute('aria-label','Изменить — '+task.title);
+      edit.onclick=()=>{editId=task.id;el('editTitle').value=task.title;el('editDialog').showModal();};
+      const remove = document.createElement('button'); remove.textContent='Удалить';
+      remove.setAttribute('aria-label','Удалить — '+task.title);
+      remove.onclick=()=>run(()=>change(task.id,'DELETE'));
+      row.append(edit,remove);
+    }
+    el('list').append(row);
+  }
+  if(config.features.pagination) {
+    el('pages').textContent=`Страница ${page} из ${result.total_pages} · Найдено ${result.total}`;
+    el('prev').disabled=page===1;el('next').disabled=page>=result.total_pages;
+  }
+  if(config.features.stats) {
+    const stats=await api('/api/tasks/stats');
+    if(current!==generation)return;
+    for(const id of ['total','completed','active'])el(id).textContent=stats[id];
+    el('percent').textContent=stats.completion_percent+'%';
+  }
+}
+
+async function change(id,method,data) {await api('/api/tasks/'+id,method,data);await refresh();}
+el('create').onsubmit=event=>{event.preventDefault();run(async()=>{await api('/api/tasks','POST',{title:el('title').value});el('title').value='';await refresh();});};
+el('filters').onsubmit=event=>{event.preventDefault();page=1;query=el('q').value.trim();status=el('status').value;run(refresh);};
+el('prev').onclick=()=>{page--;run(refresh);};
+el('next').onclick=()=>{page++;run(refresh);};
+el('limit').onchange=()=>{page=1;run(refresh);};
+el('cancelEdit').onclick=()=>el('editDialog').close();
+el('editForm').onsubmit=event=>{event.preventDefault();run(async()=>{await change(editId,'PATCH',{title:el('editTitle').value});el('editDialog').close();});};
+run(async()=>{
+  config=await api('/apihealth');el('stage').textContent='Практическая работа № '+config.stage;
+  el('filters').hidden=!config.features.search;el('pagination').hidden=!config.features.pagination;el('statistics').hidden=!config.features.stats;
+  await refresh();
+});
+</script>
+</body>
+</html>
